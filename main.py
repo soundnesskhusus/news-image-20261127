@@ -1,125 +1,210 @@
 #!/usr/bin/env python3
-"""Deliver the 27 November 2026 front page to the grader.
+"""THE WORLD TODAY — EVENING EDITION (27 Nov 2026) — entrypoint.
 
-The picture itself lives next to this file as entry.png, drawn once at
-build time. This script does not draw anything: it reads those bytes,
-walks the PNG chunk by chunk to make sure the file is a complete
-1024-by-1024 picture that ends with a proper IEND chunk, and only then
-copies it into the output directory (MAKEFUN_OUTPUT_DIR, or /output
-when that variable is unset). The copy is read back and compared byte
-for byte, so what the grader receives is exactly what was bundled.
+Reads the entry image (entry.png, next to this file), proves it is a
+well-formed 1024x1024 RGB PNG by decoding its scanlines, then places a
+verified copy in MAKEFUN_OUTPUT_DIR (default /output). Deterministic:
+the same input always produces the same report and the same copy.
 
-No network, no randomness, no clock: two runs write identical bytes.
+Usage:  MAKEFUN_OUTPUT_DIR=out python3 main.py
 """
-
-from pathlib import Path
+import hashlib
 import os
 import struct
 import sys
 import zlib
-import shutil
 
-MAGIC = b"\x89PNG\r\n\x1a\n"
-WANT_W = 1024
-WANT_H = 1024
-CAP = 1_048_576
-
-
-class BadPicture(Exception):
-    """Raised when the bundled image fails any structural check."""
+HERE = os.path.dirname(os.path.abspath(__file__))
+SOURCE = os.path.join(HERE, "entry.png")
+EXPECT_W, EXPECT_H = 1024, 1024
+PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 
 
-def fail(message):
-    print("main.py: " + message, file=sys.stderr)
-    raise SystemExit(1)
-
-def bundled_image():
-    here = Path(__file__).resolve().parent
-    return here / "entry.png"
+class EntryFault(Exception):
+    """Raised when the entry image fails any structural check."""
 
 
-def read_image():
-    path = bundled_image()
+def sha256_hex(blob):
+    return hashlib.sha256(blob).hexdigest()
+
+
+def read_source(path):
     try:
-        data = path.read_bytes()
+        with open(path, "rb") as handle:
+            return handle.read()
     except OSError as exc:
-        fail("cannot read %s: %s" % (path, exc))
-    if len(data) > CAP:
-        fail("bundled image is %d bytes, over the 1 MiB cap" % len(data))
-    if data[:8] != MAGIC:
-        fail("bundled image does not start with the PNG signature")
-    return data
+        raise EntryFault(f"cannot read {path}: {exc}") from exc
 
 
-def walk_chunks(data):
-    """Walk every chunk; return the list of chunk kinds seen.
-
-    Checks each chunk's CRC, requires IHDR first with the right size,
-    and requires the file to end exactly at the IEND chunk.
-    """
+def split_chunks(blob):
+    """Yield (kind, payload, offset) for every chunk after the magic."""
+    if blob[:8] != PNG_MAGIC:
+        raise EntryFault("bad PNG signature: first 8 bytes are not the PNG magic")
     pos = 8
-    kinds = []
-    width = height = None
-    saw_data = False
-    first = True
-    while pos + 8 <= len(data):
-        size, kind = struct.unpack(">I4s", data[pos:pos + 8])
-        body_start = pos + 8
-        body_end = body_start + size
-        if body_end + 4 > len(data):
-            raise BadPicture("chunk %r overruns the file" % kind)
-        body = data[body_start:body_end]
-        crc = struct.unpack(">I", data[body_end:body_end + 4])[0]
-        if zlib.crc32(kind + body) & 0xFFFFFFFF != crc:
-            raise BadPicture("chunk %r has a bad CRC" % kind)
-        kinds.append(kind.decode("ascii", "replace"))
-        if first and kind != b"IHDR":
-            raise BadPicture("first chunk is not IHDR")
-        first = False
-        if kind == b"IDAT":
-            saw_data = True
-        if kind == b"IHDR":
-            if size != 13:
-                raise BadPicture("IHDR is %d bytes, expected 13" % size)
-            width, height = struct.unpack(">II", body[:8])
+    seen = []
+    while pos < len(blob):
+        if pos + 8 > len(blob):
+            raise EntryFault(f"truncated chunk header at byte {pos}")
+        size, kind = struct.unpack(">I4s", blob[pos:pos + 8])
+        payload_start = pos + 8
+        payload_end = payload_start + size
+        if payload_end + 4 > len(blob):
+            raise EntryFault(f"chunk {kind.decode('ascii', 'replace')} "
+                             f"overruns the file at byte {pos}")
+        payload = blob[payload_start:payload_end]
+        stored_crc, = struct.unpack(">I", blob[payload_end:payload_end + 4])
+        actual_crc = zlib.crc32(kind + payload) & 0xFFFFFFFF
+        if stored_crc != actual_crc:
+            raise EntryFault(f"CRC mismatch in {kind.decode('ascii', 'replace')} "
+                             f"chunk at byte {pos}")
+        seen.append(kind.decode("ascii"))
+        yield kind.decode("ascii"), payload, pos
+        pos = payload_end + 4
         if kind == b"IEND":
-            if size != 0:
-                raise BadPicture("IEND carries %d bytes" % size)
-            if body_end + 4 != len(data):
-                raise BadPicture("bytes follow the IEND chunk")
             break
-        pos = body_end + 4
-    else:
-        raise BadPicture("no IEND chunk found")
-    if not saw_data:
-        raise BadPicture("no IDAT chunk: the file carries no image data")
-    if width != WANT_W or height != WANT_H:
-        raise BadPicture("image is %sx%s, expected 1024x1024"
-                         % (width, height))
-    return kinds
-
-def deliver(data):
-    out_dir = Path(os.environ.get("MAKEFUN_OUTPUT_DIR", "/output"))
-    out_dir.mkdir(parents=True, exist_ok=True)
-    dest = out_dir / "entry.png"
-    shutil.copyfile(bundled_image(), dest)
-    back = dest.read_bytes()
-    if back != data:
-        fail("the written copy differs from the bundled image")
-    return dest
+    if pos != len(blob):
+        raise EntryFault(f"{len(blob) - pos} trailing bytes after IEND")
+    return seen
 
 
-def main():
-    data = read_image()
+def parse_header(payload):
+    """Decode the IHDR payload and demand a 1024x1024 RGB image."""
+    if len(payload) != 13:
+        raise EntryFault(f"IHDR must be 13 bytes, got {len(payload)}")
+    width, height, depth, colour, comp, filt, interlace = struct.unpack(
+        ">IIBBBBB", payload)
+    if (width, height) != (EXPECT_W, EXPECT_H):
+        raise EntryFault(f"expected {EXPECT_W}x{EXPECT_H}, "
+                         f"found {width}x{height}")
+    if depth != 8:
+        raise EntryFault(f"expected 8-bit samples, found {depth}-bit")
+    if colour != 2:
+        raise EntryFault(f"expected colour type 2 (truecolour RGB), "
+                         f"found {colour}")
+    if comp != 0 or filt != 0:
+        raise EntryFault("expected compression 0 and filter method 0")
+    if interlace != 0:
+        raise EntryFault("interlaced PNGs are not accepted here")
+    return width, height
+
+
+def decode_scanlines(blob, width, height):
+    """Decompress the IDAT payloads and check every scanline's shape."""
+    chunks = list(split_chunks(blob))
+    kinds = [kind for kind, _, _ in chunks]
+    if not kinds or kinds[0] != "IHDR":
+        raise EntryFault("first chunk is not IHDR")
+    if kinds[-1] != "IEND":
+        raise EntryFault("last chunk is not IEND")
+    if "IDAT" not in kinds:
+        raise EntryFault("no IDAT pixel data found")
+    parse_header(dict((k, p) for k, p, _ in chunks)["IHDR"])
+    packed = b"".join(p for k, p, _ in chunks if k == "IDAT")
     try:
-        kinds = walk_chunks(data)
-    except BadPicture as exc:
-        fail(str(exc))
-    dest = deliver(data)
-    print("wrote %s (%d bytes, %dx%d PNG, %d chunks: %s)"
-          % (dest, len(data), WANT_W, WANT_H, len(kinds),
-             ", ".join(kinds)))
+        raw = zlib.decompress(packed)
+    except zlib.error as exc:
+        raise EntryFault(f"IDAT data does not decompress: {exc}") from exc
+    stride = 1 + width * 3
+    if len(raw) != stride * height:
+        raise EntryFault(f"decoded {len(raw)} bytes, expected "
+                         f"{stride * height} for {width}x{height} RGB")
+    for row in range(height):
+        marker = raw[row * stride]
+        if marker > 4:
+            raise EntryFault(f"scanline {row} has filter byte {marker}")
+    return kinds, raw
+
+
+def unfilter_rows(raw, width, height):
+    """Undo PNG scanline filters, returning plain RGB rows as bytes."""
+    stride = 1 + width * 3
+    bpp = 3
+    rows = []
+    prev = bytearray(width * 3)
+    for row in range(height):
+        marker = raw[row * stride]
+        line = bytearray(raw[row * stride + 1:(row + 1) * stride])
+        if marker == 0:
+            pass
+        elif marker == 1:
+            for i in range(bpp, len(line)):
+                line[i] = (line[i] + line[i - bpp]) & 0xFF
+        elif marker == 2:
+            for i in range(len(line)):
+                line[i] = (line[i] + prev[i]) & 0xFF
+        elif marker == 3:
+            for i in range(len(line)):
+                left = line[i - bpp] if i >= bpp else 0
+                line[i] = (line[i] + ((left + prev[i]) >> 1)) & 0xFF
+        elif marker == 4:
+            for i in range(len(line)):
+                a = line[i - bpp] if i >= bpp else 0
+                b = prev[i]
+                c = prev[i - bpp] if i >= bpp else 0
+                p = a + b - c
+                pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
+                pred = a if (pa <= pb and pa <= pc) else (b if pb <= pc else c)
+                line[i] = (line[i] + pred) & 0xFF
+        else:
+            raise EntryFault(f"scanline {row} has filter byte {marker}")
+        rows.append(bytes(line))
+        prev = line
+    return rows
+
+
+def sample_pixels(raw, width, height):
+    """Read a few pixels from the unfiltered rows to prove the picture
+    is not blank or uniform."""
+    rows = unfilter_rows(raw, width, height)
+    spots = [(0, 0), (width - 1, 0), (0, height - 1),
+             (width - 1, height - 1), (width // 2, height // 2),
+             (width // 2, 60)]
+    found = []
+    for col, row in spots:
+        off = col * 3
+        found.append((col, row, tuple(rows[row][off:off + 3])))
+    if len({px for _, _, px in found}) < 2:
+        raise EntryFault("sampled pixels are all identical: image looks blank")
+    return found
+
+
+def deliver_copy(blob, digest):
+    """Write the copy to MAKEFUN_OUTPUT_DIR and re-verify its digest."""
+    out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
+    os.makedirs(out_dir, exist_ok=True)
+    target = os.path.join(out_dir, "entry.png")
+    with open(target, "wb") as handle:
+        handle.write(blob)
+    with open(target, "rb") as handle:
+        again = handle.read()
+    if sha256_hex(again) != digest:
+        raise EntryFault("copy in output dir does not match the source digest")
+    return target
+
+
+def run():
+    blob = read_source(SOURCE)
+    digest = sha256_hex(blob)
+    kinds, raw = decode_scanlines(blob, EXPECT_W, EXPECT_H)
+    spots = sample_pixels(raw, EXPECT_W, EXPECT_H)
+    tally = {}
+    for kind in kinds:
+        tally[kind] = tally.get(kind, 0) + 1
+    summary = ", ".join(f"{k}x{v}" for k, v in sorted(tally.items()))
+    target = deliver_copy(blob, digest)
+    print(f"OK  entry.png {EXPECT_W}x{EXPECT_H} RGB, "
+          f"{len(blob)} bytes, sha256 {digest}")
+    print(f"OK  chunks: {summary}")
+    print("OK  sampled pixels: " +
+          ", ".join(f"({c},{r})=#{p[0]:02x}{p[1]:02x}{p[2]:02x}"
+                    for c, r, p in spots))
+    print(f"OK  verified copy written to {target}")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        sys.exit(run())
+    except EntryFault as problem:
+        print(f"FAIL  {problem}", file=sys.stderr)
+        sys.exit(1)
